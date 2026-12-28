@@ -7,8 +7,10 @@ import { load, save } from './storage';
 
 const KEPT_KEY = 'kept';
 const PENDING_KEY = 'pending';
-const FREED_KEY = 'freedBytes';
+const FREED_KEY = 'freed';
 const DUPLICATES_KEY = 'duplicateGroups';
+
+export type Savings = { device: number; cloud: number };
 
 type Library = {
   permission: PermissionStatus;
@@ -19,13 +21,16 @@ type Library = {
   categories: Category[];
   assetById: (id: string) => PhotoAsset | undefined;
   pending: string[];
-  freedBytes: number;
+  freed: Savings;
+  /** True when some originals live only in iCloud, so device and iCloud savings differ. */
+  usesICloud: boolean;
+  savingsFor: (ids: string[]) => Savings;
   keep: (id: string) => void;
   markForDeletion: (id: string) => void;
   /** Returns a photo to the pool, whether it was kept or marked for deletion. */
   restore: (id: string) => void;
-  /** Resolves with bytes freed, or null if the user cancelled. */
-  deletePending: () => Promise<number | null>;
+  /** Resolves with what was freed, or null if the user cancelled. */
+  deletePending: () => Promise<Savings | null>;
   resetKept: () => void;
   keptCount: number;
 };
@@ -40,11 +45,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [duplicateGroups, setDuplicateGroups] = useState<string[][]>(() => load(DUPLICATES_KEY, []));
   const [kept, setKept] = useState<Set<string>>(() => new Set(load<string[]>(KEPT_KEY, [])));
   const [pending, setPending] = useState<string[]>(() => load(PENDING_KEY, []));
-  const [freedBytes, setFreedBytes] = useState<number>(() => load(FREED_KEY, 0));
+  const [freed, setFreed] = useState<Savings>(() => load(FREED_KEY, { device: 0, cloud: 0 }));
 
   useEffect(() => save(KEPT_KEY, [...kept]), [kept]);
   useEffect(() => save(PENDING_KEY, pending), [pending]);
-  useEffect(() => save(FREED_KEY, freedBytes), [freedBytes]);
+  useEffect(() => save(FREED_KEY, freed), [freed]);
 
   useEffect(() => {
     const subs = [
@@ -98,6 +103,19 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   );
   const byId = useMemo(() => new Map((assets ?? []).map((a) => [a.id, a])), [assets]);
   const assetById = useCallback((id: string) => byId.get(id), [byId]);
+  const usesICloud = useMemo(() => !!assets?.some((a) => a.localSize < a.size), [assets]);
+  const savingsFor = useCallback(
+    (ids: string[]) =>
+      ids.reduce(
+        (sum, id) => {
+          const asset = byId.get(id);
+          if (!asset) return sum;
+          return { device: sum.device + asset.localSize, cloud: sum.cloud + (usesICloud ? asset.size : 0) };
+        },
+        { device: 0, cloud: 0 },
+      ),
+    [byId, usesICloud],
+  );
 
   const keep = useCallback((id: string) => setKept((prev) => new Set(prev).add(id)), []);
   const markForDeletion = useCallback(
@@ -119,12 +137,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const deleted = await PhotoScanner.deleteAssets(ids);
     if (!deleted) return null;
     const removed = new Set(ids);
-    const bytes = ids.reduce((sum, id) => sum + (byId.get(id)?.size ?? 0), 0);
+    const savings = savingsFor(ids);
     setAssets((prev) => prev?.filter((a) => !removed.has(a.id)) ?? null);
     setPending((prev) => prev.filter((id) => !removed.has(id)));
-    setFreedBytes((prev) => prev + bytes);
-    return bytes;
-  }, [pending, byId]);
+    setFreed((prev) => ({ device: prev.device + savings.device, cloud: prev.cloud + savings.cloud }));
+    return savings;
+  }, [pending, savingsFor]);
 
   const resetKept = useCallback(() => setKept(new Set()), []);
 
@@ -137,7 +155,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     categories,
     assetById,
     pending,
-    freedBytes,
+    freed,
+    usesICloud,
+    savingsFor,
     keep,
     markForDeletion,
     restore,

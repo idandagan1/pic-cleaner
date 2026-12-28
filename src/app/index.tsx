@@ -46,7 +46,7 @@ function Onboarding() {
 
 function Dashboard() {
   const theme = useTheme();
-  const { permission, assets, scanProgress, duplicatesProgress, categories, pending, freedBytes, keptCount, resetKept } =
+  const { permission, assets, scanProgress, duplicatesProgress, categories, pending, freed, keptCount, resetKept } =
     useLibrary();
 
   const librarySize = assets?.reduce((sum, a) => sum + a.size, 0) ?? 0;
@@ -57,7 +57,10 @@ function Dashboard() {
         <Text style={[styles.title, { color: theme.text }]}>Pic Cleaner</Text>
 
         <View style={[styles.statCard, { backgroundColor: theme.surface }]}>
-          <Stat label="Freed so far" value={formatBytes(freedBytes)} />
+          <Stat
+            label={freed.cloud > 0 ? `Freed on iPhone\n${formatBytes(freed.cloud)} in iCloud` : 'Freed so far'}
+            value={formatBytes(freed.device)}
+          />
           <View style={[styles.divider, { backgroundColor: theme.separator }]} />
           <Stat
             label={assets ? `${assets.length.toLocaleString()} items` : 'Library'}
@@ -173,7 +176,7 @@ const styles = StyleSheet.create({
   statCard: { borderRadius: 16, flexDirection: 'row', paddingVertical: 18 },
   stat: { flex: 1, alignItems: 'center', gap: 2 },
   statValue: { fontSize: 24, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  statLabel: { fontSize: 13 },
+  statLabel: { fontSize: 13, textAlign: 'center' },
   divider: { width: StyleSheet.hairlineWidth },
   pendingBanner: { borderRadius: 14, paddingVertical: 14, alignItems: 'center' },
   list: { borderRadius: 16, overflow: 'hidden' },

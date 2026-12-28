@@ -14,7 +14,7 @@ type HistoryEntry = { id: string; direction: SwipeDirection };
 export default function SwipeScreen() {
   const theme = useTheme();
   const { category: key } = useLocalSearchParams<{ category: CategoryKey }>();
-  const { categories, keep, markForDeletion, restore, pending, assetById } = useLibrary();
+  const { categories, keep, markForDeletion, restore, pending, savingsFor, usesICloud } = useLibrary();
 
   // Snapshot the deck so it doesn't reshuffle as the library state changes under us.
   const [deck] = useState(() => categories.find((c) => c.key === key));
@@ -26,7 +26,7 @@ export default function SwipeScreen() {
 
   const current = deck.candidates[index];
   const next = deck.candidates[index + 1];
-  const pendingBytes = pending.reduce((sum, id) => sum + (assetById(id)?.size ?? 0), 0);
+  const savings = savingsFor(pending);
 
   const onSwiped = (direction: SwipeDirection) => {
     if (!current) return;
@@ -49,9 +49,12 @@ export default function SwipeScreen() {
       <Stack.Screen options={{ title: deck.title }} />
 
       <View style={styles.counter}>
-        <Text style={[styles.counterValue, { color: theme.text }]}>{formatBytes(pendingBytes)}</Text>
+        <Text style={[styles.counterValue, { color: theme.text }]}>{formatBytes(savings.device)}</Text>
         <Text style={[styles.counterLabel, { color: theme.secondary }]}>
-          ready to free · {Math.min(index + 1, deck.candidates.length)} of {deck.candidates.length}
+          {usesICloud ? `on iPhone · ${formatBytes(savings.cloud)} in iCloud` : 'ready to free'}
+        </Text>
+        <Text style={[styles.counterLabel, { color: theme.secondary }]}>
+          {Math.min(index + 1, deck.candidates.length)} of {deck.candidates.length}
         </Text>
       </View>
 

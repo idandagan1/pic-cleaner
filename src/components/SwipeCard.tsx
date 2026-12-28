@@ -106,6 +106,7 @@ export function SwipeCard({ candidate, onSwiped, ref }: Props) {
           <Text style={[styles.size, { color: theme.text }]}>{formatBytes(asset.size)}</Text>
           <Text style={[styles.meta, { color: theme.secondary }]}>
             {formatDate(asset.creationTime)} · {asset.width}×{asset.height}
+            {asset.localSize < asset.size && ` · ${formatBytes(asset.localSize)} on iPhone`}
           </Text>
         </View>
       </Animated.View>

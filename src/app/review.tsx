@@ -5,7 +5,7 @@ import { Alert, FlatList, Pressable, StyleSheet, Text, useWindowDimensions, View
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { formatBytes, photoUri } from '@/lib/format';
-import { useLibrary } from '@/lib/library';
+import { useLibrary, type Savings } from '@/lib/library';
 import { useTheme } from '@/lib/theme';
 
 const COLUMNS = 3;
@@ -14,18 +14,18 @@ const GAP = 2;
 export default function ReviewScreen() {
   const theme = useTheme();
   const { width } = useWindowDimensions();
-  const { pending, restore, assetById, deletePending, freedBytes } = useLibrary();
+  const { pending, restore, deletePending, freed, savingsFor, usesICloud } = useLibrary();
   const [deleting, setDeleting] = useState(false);
-  const [freedNow, setFreedNow] = useState<number | null>(null);
+  const [freedNow, setFreedNow] = useState<Savings | null>(null);
 
   const tile = (width - GAP * (COLUMNS - 1)) / COLUMNS;
-  const totalBytes = pending.reduce((sum, id) => sum + (assetById(id)?.size ?? 0), 0);
+  const savings = savingsFor(pending);
 
   const onDelete = async () => {
     setDeleting(true);
     try {
-      const bytes = await deletePending();
-      if (bytes != null) setFreedNow(bytes);
+      const result = await deletePending();
+      if (result) setFreedNow(result);
     } catch (e) {
       Alert.alert('Couldn’t delete', e instanceof Error ? e.message : String(e));
     } finally {
@@ -37,11 +37,15 @@ export default function ReviewScreen() {
     return (
       <SafeAreaView style={[styles.center, { backgroundColor: theme.background }]}>
         <Stack.Screen options={{ title: 'Done' }} />
-        <Text style={[styles.bigNumber, { color: theme.text }]}>{formatBytes(freedNow)}</Text>
-        <Text style={[styles.caption, { color: theme.secondary }]}>freed</Text>
+        <Text style={[styles.bigNumber, { color: theme.text }]}>{formatBytes(freedNow.device)}</Text>
+        <Text style={[styles.caption, { color: theme.secondary }]}>freed on iPhone</Text>
+        {freedNow.cloud > 0 && (
+          <Text style={[styles.cloud, { color: theme.text }]}>{formatBytes(freedNow.cloud)} freed in iCloud</Text>
+        )}
         <Text style={[styles.note, { color: theme.secondary }]}>
-          {formatBytes(freedBytes)} freed in total.{'\n'}Deleted items stay in Recently Deleted for 30 days — empty it
-          in Photos to reclaim the space right away.
+          {formatBytes(freed.device)} on iPhone{freed.cloud > 0 ? ` and ${formatBytes(freed.cloud)} in iCloud` : ''}{' '}
+          freed in total.{'\n'}Deleted items stay in Recently Deleted for 30 days — empty it in Photos to reclaim the
+          space right away.
         </Text>
         <Pressable style={[styles.button, { backgroundColor: theme.accent }]} onPress={() => router.dismissAll()}>
           <Text style={styles.buttonText}>Back home</Text>
@@ -76,9 +80,14 @@ export default function ReviewScreen() {
           onPress={onDelete}
         >
           <Text style={styles.buttonText}>
-            Delete {pending.length} · {formatBytes(totalBytes)}
+            Delete {pending.length} · {formatBytes(savings.device)}
           </Text>
         </Pressable>
+        {usesICloud && (
+          <Text style={[styles.hint, { color: theme.secondary }]}>
+            Frees {formatBytes(savings.device)} on iPhone and {formatBytes(savings.cloud)} in iCloud
+          </Text>
+        )}
       </View>
     </SafeAreaView>
   );
@@ -93,5 +102,6 @@ const styles = StyleSheet.create({
   buttonText: { color: '#fff', fontSize: 17, fontWeight: '600' },
   bigNumber: { fontSize: 56, fontWeight: '700' },
   caption: { fontSize: 20 },
+  cloud: { fontSize: 17, fontWeight: '600', marginTop: 8 },
   note: { fontSize: 14, textAlign: 'center', marginVertical: 24, lineHeight: 20 },
 });

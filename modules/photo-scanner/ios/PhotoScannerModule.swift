@@ -69,6 +69,7 @@ public class PhotoScannerModule: Module {
         self.sendEvent("onScanProgress", ["done": index, "total": total])
       }
       guard asset.mediaType == .image || asset.mediaType == .video else { return }
+      let sizes = Self.fileSizes(asset)
       items.append([
         "id": asset.localIdentifier,
         "mediaType": asset.mediaType == .video ? "video" : "image",
@@ -76,7 +77,8 @@ public class PhotoScannerModule: Module {
         "isLivePhoto": asset.mediaSubtypes.contains(.photoLive),
         "isBurstExtra": asset.burstIdentifier != nil && !asset.representsBurst,
         "isFavorite": asset.isFavorite,
-        "size": Self.fileSize(asset),
+        "size": sizes.total,
+        "localSize": sizes.local,
         "creationTime": (asset.creationDate?.timeIntervalSince1970 ?? 0) * 1000,
         "width": asset.pixelWidth,
         "height": asset.pixelHeight,
@@ -88,11 +90,24 @@ public class PhotoScannerModule: Module {
   }
 
   // Sums every resource (original, edited version, Live Photo video) so the
-  // number matches what deleting the asset actually frees.
-  private static func fileSize(_ asset: PHAsset) -> Double {
-    PHAssetResource.assetResources(for: asset).reduce(0) { sum, resource in
-      sum + ((resource.value(forKey: "fileSize") as? NSNumber)?.doubleValue ?? 0)
+  // number matches what deleting the asset actually frees. `local` only counts
+  // resources downloaded to the device: with "Optimize iPhone Storage" the
+  // originals live in iCloud and the phone keeps just a small preview.
+  private static func fileSizes(_ asset: PHAsset) -> (total: Double, local: Double) {
+    var total: Double = 0
+    var local: Double = 0
+    for resource in PHAssetResource.assetResources(for: asset) {
+      let size = (resource.value(forKey: "fileSize") as? NSNumber)?.doubleValue ?? 0
+      total += size
+      if isLocallyAvailable(resource) { local += size }
     }
+    return (total, local)
+  }
+
+  private static func isLocallyAvailable(_ resource: PHAssetResource) -> Bool {
+    guard resource.responds(to: Selector(("isLocallyAvailable"))) || resource.responds(to: Selector(("locallyAvailable")))
+    else { return true }
+    return (resource.value(forKey: "locallyAvailable") as? Bool) ?? true
   }
 
   // MARK: - Duplicates

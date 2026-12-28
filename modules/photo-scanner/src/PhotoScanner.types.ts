@@ -8,8 +8,10 @@ export type PhotoAsset = {
   /** A burst frame that isn't the one iOS picked to represent the burst. */
   isBurstExtra: boolean;
   isFavorite: boolean;
-  /** Bytes freed by deleting this asset. */
+  /** Full size of all resources; what deleting frees from iCloud when iCloud Photos is on. */
   size: number;
+  /** Bytes of those resources actually stored on this device. */
+  localSize: number;
   /** Milliseconds since epoch. */
   creationTime: number;
   width: number;
