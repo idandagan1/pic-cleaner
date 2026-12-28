@@ -9,12 +9,12 @@ import { formatBytes } from '@/lib/format';
 import { useLibrary } from '@/lib/library';
 import { useTheme } from '@/lib/theme';
 
-type HistoryEntry = { id: string; direction: SwipeDirection };
+type HistoryEntry = { id: string; direction: SwipeDirection; position: number };
 
 export default function SwipeScreen() {
   const theme = useTheme();
   const { category: key } = useLocalSearchParams<{ category: CategoryKey }>();
-  const { categories, keep, markForDeletion, restore, pending, savingsFor, usesICloud } = useLibrary();
+  const { categories, keep, markForDeletion, restore, pending, savingsFor, usesICloud, assetById } = useLibrary();
 
   // Snapshot the deck so it doesn't reshuffle as the library state changes under us.
   const [deck] = useState(() => categories.find((c) => c.key === key));
@@ -24,24 +24,33 @@ export default function SwipeScreen() {
 
   if (!deck) return null;
 
-  const current = deck.candidates[index];
-  const next = deck.candidates[index + 1];
+  // Skip photos deleted since the deck was dealt (from Review, or outside the app).
+  const exists = (position: number) => !!assetById(deck.candidates[position].asset.id);
+  const nextAvailable = (from: number) => {
+    let position = from;
+    while (position < deck.candidates.length && !exists(position)) position++;
+    return position;
+  };
+  const position = nextAvailable(index);
+  const current = deck.candidates[position];
+  const next = deck.candidates[nextAvailable(position + 1)];
   const savings = savingsFor(pending);
+  const undoable = history.filter((entry) => assetById(entry.id));
 
   const onSwiped = (direction: SwipeDirection) => {
     if (!current) return;
     if (direction === 'keep') keep(current.asset.id);
     else markForDeletion(current.asset.id);
-    setHistory((h) => [...h, { id: current.asset.id, direction }]);
-    setIndex((i) => i + 1);
+    setHistory((h) => [...h, { id: current.asset.id, direction, position }]);
+    setIndex(position + 1);
   };
 
   const undo = () => {
-    const last = history.at(-1);
+    const last = undoable.at(-1);
     if (!last) return;
     restore(last.id);
-    setHistory((h) => h.slice(0, -1));
-    setIndex((i) => i - 1);
+    setHistory((h) => h.slice(0, h.indexOf(last)));
+    setIndex(last.position);
   };
 
   return (
@@ -54,7 +63,7 @@ export default function SwipeScreen() {
           {usesICloud ? `on iPhone · ${formatBytes(savings.cloud)} in iCloud` : 'ready to free'}
         </Text>
         <Text style={[styles.counterLabel, { color: theme.secondary }]}>
-          {Math.min(index + 1, deck.candidates.length)} of {deck.candidates.length}
+          {Math.min(position + 1, deck.candidates.length)} of {deck.candidates.length}
         </Text>
       </View>
 
@@ -80,7 +89,7 @@ export default function SwipeScreen() {
 
       <View style={styles.actions}>
         <RoundButton label="✕" color={theme.delete} disabled={!current} onPress={() => cardRef.current?.swipe('delete')} />
-        <RoundButton label="↺" color={theme.secondary} small disabled={history.length === 0} onPress={undo} />
+        <RoundButton label="↺" color={theme.secondary} small disabled={undoable.length === 0} onPress={undo} />
         <RoundButton label="✓" color={theme.keep} disabled={!current} onPress={() => cardRef.current?.swipe('keep')} />
       </View>
 

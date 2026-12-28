@@ -1,14 +1,37 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AppState } from 'react-native';
 
 import PhotoScanner, { type PermissionStatus, type PhotoAsset, type Progress } from '../../modules/photo-scanner';
-import { buildCategories, type Category } from './categories';
+import { buildCategories, indexCategories, type Category } from './categories';
 import { load, save } from './storage';
 
 const KEPT_KEY = 'kept';
 const PENDING_KEY = 'pending';
 const FREED_KEY = 'freed';
 const DUPLICATES_KEY = 'duplicateGroups';
+
+const SAVE_DELAY_MS = 500;
+// iCloud sync can fire many change notifications in a row.
+const RESCAN_DELAY_MS = 1500;
+
+/** Persists a value after it stops changing, and right away when the app goes to the background. */
+function usePersisted<T>(key: string, value: T, serialize: (value: T) => unknown = (v) => v) {
+  const latest = useRef({ value, serialize });
+  latest.current = { value, serialize };
+  const flush = useCallback(() => save(key, latest.current.serialize(latest.current.value)), [key]);
+
+  useEffect(() => {
+    const timer = setTimeout(flush, SAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [value, flush]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') flush();
+    });
+    return () => sub.remove();
+  }, [flush]);
+}
 
 export type Savings = { device: number; cloud: number };
 
@@ -25,6 +48,8 @@ type Library = {
   /** True when some originals live only in iCloud, so device and iCloud savings differ. */
   usesICloud: boolean;
   savingsFor: (ids: string[]) => Savings;
+  /** Re-measures these assets, since cached sizes can be days old. */
+  refreshSizes: (ids: string[]) => Promise<void>;
   keep: (id: string) => void;
   markForDeletion: (id: string) => void;
   /** Returns a photo to the pool, whether it was kept or marked for deletion. */
@@ -47,9 +72,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState<string[]>(() => load(PENDING_KEY, []));
   const [freed, setFreed] = useState<Savings>(() => load(FREED_KEY, { device: 0, cloud: 0 }));
 
-  useEffect(() => save(KEPT_KEY, [...kept]), [kept]);
-  useEffect(() => save(PENDING_KEY, pending), [pending]);
-  useEffect(() => save(FREED_KEY, freed), [freed]);
+  const [scanRequest, setScanRequest] = useState(0);
+
+  usePersisted(KEPT_KEY, kept, (set) => [...set]);
+  usePersisted(PENDING_KEY, pending);
+  usePersisted(FREED_KEY, freed);
 
   useEffect(() => {
     const subs = [
@@ -71,6 +98,21 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!hasAccess) return;
+    PhotoScanner.startObservingChanges();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sub = PhotoScanner.addListener('onLibraryChange', () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => setScanRequest((n) => n + 1), RESCAN_DELAY_MS);
+    });
+    return () => {
+      clearTimeout(timer);
+      sub.remove();
+    };
+  }, [hasAccess]);
+
+  // Rescans on first access, when access widens from limited to full, and when the library changes.
+  useEffect(() => {
+    if (!hasAccess) return;
     let cancelled = false;
     (async () => {
       const scanned = await PhotoScanner.scanLibrary();
@@ -90,16 +132,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [hasAccess]);
+  }, [hasAccess, permission, scanRequest]);
 
   const requestPermission = useCallback(async () => {
     setPermission(await PhotoScanner.requestPermission());
   }, []);
 
   const pendingSet = useMemo(() => new Set(pending), [pending]);
+  const categoryIndex = useMemo(
+    () => (assets ? indexCategories(assets, duplicateGroups) : null),
+    [assets, duplicateGroups],
+  );
   const categories = useMemo(
-    () => (assets ? buildCategories(assets, duplicateGroups, kept, pendingSet) : []),
-    [assets, duplicateGroups, kept, pendingSet],
+    () => (categoryIndex ? buildCategories(categoryIndex, kept, pendingSet) : []),
+    [categoryIndex, kept, pendingSet],
   );
   const byId = useMemo(() => new Map((assets ?? []).map((a) => [a.id, a])), [assets]);
   const assetById = useCallback((id: string) => byId.get(id), [byId]);
@@ -132,17 +178,28 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     setPending((prev) => prev.filter((p) => p !== id));
   }, []);
 
+  const refreshSizes = useCallback(async (ids: string[]) => {
+    if (!ids.length) return;
+    const fresh = new Map((await PhotoScanner.refreshSizes(ids)).map((s) => [s.id, s]));
+    setAssets((prev) => prev?.map((a) => (fresh.has(a.id) ? { ...a, ...fresh.get(a.id) } : a)) ?? null);
+  }, []);
+
   const deletePending = useCallback(async () => {
     const ids = pending;
+    // Measure before deleting: afterwards there's nothing left to measure.
+    const fresh = await PhotoScanner.refreshSizes(ids);
     const deleted = await PhotoScanner.deleteAssets(ids);
     if (!deleted) return null;
     const removed = new Set(ids);
-    const savings = savingsFor(ids);
+    const savings = fresh.reduce(
+      (sum, s) => ({ device: sum.device + s.localSize, cloud: sum.cloud + (usesICloud ? s.size : 0) }),
+      { device: 0, cloud: 0 },
+    );
     setAssets((prev) => prev?.filter((a) => !removed.has(a.id)) ?? null);
     setPending((prev) => prev.filter((id) => !removed.has(id)));
     setFreed((prev) => ({ device: prev.device + savings.device, cloud: prev.cloud + savings.cloud }));
     return savings;
-  }, [pending, savingsFor]);
+  }, [pending, usesICloud]);
 
   const resetKept = useCallback(() => setKept(new Set()), []);
 
@@ -158,6 +215,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     freed,
     usesICloud,
     savingsFor,
+    refreshSizes,
     keep,
     markForDeletion,
     restore,

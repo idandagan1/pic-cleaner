@@ -25,4 +25,6 @@ export type Progress = { done: number; total: number };
 export type PhotoScannerEvents = {
   onScanProgress: (progress: Progress) => void;
   onDuplicatesProgress: (progress: Progress) => void;
+  /** Assets were added, removed or changed outside the app. */
+  onLibraryChange: () => void;
 };

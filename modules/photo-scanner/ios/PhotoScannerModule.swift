@@ -4,16 +4,26 @@ import UIKit
 import Vision
 
 public class PhotoScannerModule: Module {
+  // Serial: the caches and the last fetch result are only touched on this queue.
   private let queue = DispatchQueue(label: "photo-scanner", qos: .userInitiated)
 
   // Photos taken this close together are compared for visual similarity.
   private let duplicateWindowSeconds: TimeInterval = 120
   private let maxNeighbors = 20
 
+  // iPhone-vs-iCloud placement changes without touching the modification
+  // date, so cached sizes are re-measured after this long.
+  private let sizeCacheTTL: TimeInterval = 3 * 24 * 3600
+
+  private lazy var sizeCache: [String: SizeEntry] = DiskCache.load("sizes.json") ?? [:]
+  private lazy var distanceCache: [String: Float] = DiskCache.load("distances.json") ?? [:]
+  private var lastFetch: PHFetchResult<PHAsset>?
+  private var changeObserver: ChangeObserver?
+
   public func definition() -> ModuleDefinition {
     Name("PhotoScanner")
 
-    Events("onScanProgress", "onDuplicatesProgress")
+    Events("onScanProgress", "onDuplicatesProgress", "onLibraryChange")
 
     Function("getPermissionStatus") { () -> String in
       Self.statusString(PHPhotoLibrary.authorizationStatus(for: .readWrite))
@@ -25,9 +35,42 @@ public class PhotoScannerModule: Module {
       }
     }
 
+    // Registering before access is granted would trigger the permission prompt.
+    Function("startObservingChanges") { [weak self] in
+      guard let self, self.changeObserver == nil else { return }
+      let observer = ChangeObserver { [weak self] change in
+        self?.queue.async {
+          guard let self, let fetch = self.lastFetch, change.changeDetails(for: fetch) != nil else { return }
+          self.sendEvent("onLibraryChange", [:])
+        }
+      }
+      PHPhotoLibrary.shared().register(observer)
+      self.changeObserver = observer
+    }
+
+    OnDestroy {
+      if let observer = self.changeObserver {
+        PHPhotoLibrary.shared().unregisterChangeObserver(observer)
+      }
+    }
+
     AsyncFunction("scanLibrary") { (promise: Promise) in
       self.queue.async {
         promise.resolve(self.scan())
+      }
+    }
+
+    // Re-measures specific assets, bypassing the cache. Used right before
+    // deleting so "freed" numbers reflect where each photo lives now.
+    AsyncFunction("refreshSizes") { (ids: [String], promise: Promise) in
+      self.queue.async {
+        var items: [[String: Any]] = []
+        PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
+          let sizes = self.measure(asset)
+          items.append(["id": asset.localIdentifier, "size": sizes.total, "localSize": sizes.local])
+        }
+        DiskCache.save(self.sizeCache, "sizes.json")
+        promise.resolve(items)
       }
     }
 
@@ -60,8 +103,11 @@ public class PhotoScannerModule: Module {
     options.includeAllBurstAssets = true
     options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
     let result = PHAsset.fetchAssets(with: options)
+    lastFetch = result
     let total = result.count
 
+    let now = Date().timeIntervalSince1970
+    var freshCache: [String: SizeEntry] = [:]
     var items: [[String: Any]] = []
     items.reserveCapacity(total)
     result.enumerateObjects { asset, index, _ in
@@ -69,7 +115,17 @@ public class PhotoScannerModule: Module {
         self.sendEvent("onScanProgress", ["done": index, "total": total])
       }
       guard asset.mediaType == .image || asset.mediaType == .video else { return }
-      let sizes = Self.fileSizes(asset)
+
+      let modified = asset.modificationDate?.timeIntervalSince1970 ?? 0
+      let sizes: SizeEntry
+      if let cached = self.sizeCache[asset.localIdentifier], cached.modified == modified,
+        now - cached.checked < self.sizeCacheTTL {
+        sizes = cached
+      } else {
+        sizes = self.measure(asset)
+      }
+      freshCache[asset.localIdentifier] = sizes
+
       items.append([
         "id": asset.localIdentifier,
         "mediaType": asset.mediaType == .video ? "video" : "image",
@@ -85,6 +141,8 @@ public class PhotoScannerModule: Module {
         "duration": asset.duration,
       ])
     }
+    sizeCache = freshCache
+    DiskCache.save(freshCache, "sizes.json")
     sendEvent("onScanProgress", ["done": total, "total": total])
     return items
   }
@@ -93,7 +151,15 @@ public class PhotoScannerModule: Module {
   // number matches what deleting the asset actually frees. `local` only counts
   // resources downloaded to the device: with "Optimize iPhone Storage" the
   // originals live in iCloud and the phone keeps just a small preview.
-  private static func fileSizes(_ asset: PHAsset) -> (total: Double, local: Double) {
+  private func measure(_ asset: PHAsset) -> SizeEntry {
+    let entry = autoreleasepool {
+      Self.fileSizes(asset, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
+    }
+    sizeCache[asset.localIdentifier] = entry
+    return entry
+  }
+
+  private static func fileSizes(_ asset: PHAsset, modified: Double) -> SizeEntry {
     var total: Double = 0
     var local: Double = 0
     for resource in PHAssetResource.assetResources(for: asset) {
@@ -101,7 +167,7 @@ public class PhotoScannerModule: Module {
       total += size
       if isLocallyAvailable(resource) { local += size }
     }
-    return (total, local)
+    return SizeEntry(modified: modified, checked: Date().timeIntervalSince1970, total: total, local: local)
   }
 
   private static func isLocallyAvailable(_ resource: PHAssetResource) -> Bool {
@@ -149,18 +215,30 @@ public class PhotoScannerModule: Module {
     }
 
     let threshold = Self.similarityThreshold
+    var freshDistances: [String: Float] = [:]
     for (n, (i, j)) in pairs.enumerated() {
       if n % 50 == 0 {
         sendEvent("onDuplicatesProgress", ["done": n, "total": pairs.count])
       }
-      if root(i) == root(j) { continue }
-      guard let a = printFor(i), let b = printFor(j) else { continue }
-      var distance: Float = .greatestFiniteMagnitude
-      try? a.computeDistance(&distance, to: b)
+      let key = Self.pairKey(assets[i], assets[j])
+      let distance: Float
+      if let cached = distanceCache[key] {
+        distance = cached
+      } else if let a = printFor(i), let b = printFor(j) {
+        var computed: Float = .greatestFiniteMagnitude
+        try? a.computeDistance(&computed, to: b)
+        distance = computed
+      } else {
+        // No image available offline; don't cache so it's retried next scan.
+        continue
+      }
+      freshDistances[key] = distance
       if distance <= threshold {
         parent[root(j)] = root(i)
       }
     }
+    distanceCache = freshDistances
+    DiskCache.save(freshDistances, "distances.json")
     sendEvent("onDuplicatesProgress", ["done": pairs.count, "total": pairs.count])
 
     var groups: [Int: [String]] = [:]
@@ -168,6 +246,12 @@ public class PhotoScannerModule: Module {
       groups[root(i), default: []].append(assets[i].localIdentifier)
     }
     return groups.values.filter { $0.count > 1 }
+  }
+
+  // Includes modification dates so an edited photo gets compared again.
+  private static func pairKey(_ a: PHAsset, _ b: PHAsset) -> String {
+    let stamp = { (asset: PHAsset) in "\(asset.localIdentifier)@\(asset.modificationDate?.timeIntervalSince1970 ?? 0)" }
+    return "\(stamp(a))|\(stamp(b))"
   }
 
   // Revision 2 (iOS 17+) returns normalized vectors, so distances live on a
@@ -211,5 +295,43 @@ public class PhotoScannerModule: Module {
     case .restricted: return "restricted"
     default: return "notDetermined"
     }
+  }
+}
+
+private struct SizeEntry: Codable {
+  let modified: Double
+  /** When the sizes were measured. */
+  let checked: Double
+  let total: Double
+  let local: Double
+}
+
+private final class ChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
+  private let onChange: (PHChange) -> Void
+
+  init(_ onChange: @escaping (PHChange) -> Void) {
+    self.onChange = onChange
+  }
+
+  func photoLibraryDidChange(_ changeInstance: PHChange) {
+    onChange(changeInstance)
+  }
+}
+
+private enum DiskCache {
+  private static var directory: URL? {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("PhotoScanner", isDirectory: true)
+  }
+
+  static func load<T: Decodable>(_ name: String) -> T? {
+    guard let url = directory?.appendingPathComponent(name), let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(T.self, from: data)
+  }
+
+  static func save<T: Encodable>(_ value: T, _ name: String) {
+    guard let directory, let data = try? JSONEncoder().encode(value) else { return }
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try? data.write(to: directory.appendingPathComponent(name), options: .atomic)
   }
 }

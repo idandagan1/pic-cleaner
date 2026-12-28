@@ -1,6 +1,6 @@
 import { Image } from 'expo-image';
 import { router, Stack } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, FlatList, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -14,9 +14,15 @@ const GAP = 2;
 export default function ReviewScreen() {
   const theme = useTheme();
   const { width } = useWindowDimensions();
-  const { pending, restore, deletePending, freed, savingsFor, usesICloud } = useLibrary();
+  const { pending, restore, deletePending, freed, savingsFor, usesICloud, refreshSizes } = useLibrary();
   const [deleting, setDeleting] = useState(false);
   const [freedNow, setFreedNow] = useState<Savings | null>(null);
+
+  // Only on open: the list shrinks as photos are spared, it never grows here.
+  useEffect(() => {
+    refreshSizes(pending).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const tile = (width - GAP * (COLUMNS - 1)) / COLUMNS;
   const savings = savingsFor(pending);

@@ -35,9 +35,13 @@ export function SwipeCard({ candidate, onSwiped, ref }: Props) {
   const distanceThreshold = width * 0.3;
   const translateX = useSharedValue(0);
   const translateY = useSharedValue(0);
+  // Set once the card is leaving, so a second tap or drag can't swipe it twice.
+  const dismissed = useSharedValue(false);
 
   const flyAway = (direction: SwipeDirection) => {
     'worklet';
+    if (dismissed.value) return;
+    dismissed.value = true;
     const sign = direction === 'keep' ? 1 : -1;
     translateX.value = withTiming(sign * width * 1.5, { duration: 220 }, (finished) => {
       if (finished) scheduleOnRN(onSwiped, direction);
@@ -49,11 +53,13 @@ export function SwipeCard({ candidate, onSwiped, ref }: Props) {
   const pan = usePanGesture({
     onUpdate: (e) => {
       'worklet';
+      if (dismissed.value) return;
       translateX.value = e.translationX;
       translateY.value = e.translationY;
     },
     onDeactivate: (e) => {
       'worklet';
+      if (dismissed.value) return;
       if (Math.abs(e.translationX) > distanceThreshold || Math.abs(e.velocityX) > VELOCITY_THRESHOLD) {
         flyAway(e.translationX > 0 ? 'keep' : 'delete');
       } else {
