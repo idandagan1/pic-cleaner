@@ -8,7 +8,9 @@ public class PhotoScannerModule: Module {
   private let queue = DispatchQueue(label: "photo-scanner", qos: .userInitiated)
 
   // Photos taken this close together are compared for visual similarity.
-  private let duplicateWindowSeconds: TimeInterval = 120
+  // Retakes almost always happen within the same minute; a wider window mostly
+  // adds comparison time.
+  private let duplicateWindowSeconds: TimeInterval = 60
   private let maxNeighbors = 20
 
   // iPhone-vs-iCloud placement changes without touching the modification

@@ -14,9 +14,10 @@ export default function RootLayout() {
         <Stack
           screenOptions={{
             headerShadowVisible: false,
+            headerBackButtonDisplayMode: 'minimal',
+            headerTitleStyle: { color: theme.text, fontWeight: '600' },
             headerStyle: { backgroundColor: theme.background },
             headerTintColor: theme.accent,
-            headerTitleStyle: { color: theme.text },
             contentStyle: { backgroundColor: theme.background },
           }}
         >

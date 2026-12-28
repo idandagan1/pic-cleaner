@@ -1,6 +1,9 @@
+import * as Haptics from 'expo-haptics';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
+import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import Animated, { interpolate, useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { SwipeCard, type SwipeCardHandle, type SwipeDirection } from '@/components/SwipeCard';
@@ -21,6 +24,12 @@ export default function SwipeScreen() {
   const [index, setIndex] = useState(0);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const cardRef = useRef<SwipeCardHandle>(null);
+  const drag = useSharedValue(0);
+
+  const behindStyle = useAnimatedStyle(() => {
+    const p = Math.abs(drag.value);
+    return { transform: [{ scale: interpolate(p, [0, 1], [0.93, 1]) }], opacity: interpolate(p, [0, 1], [0.5, 1]) };
+  });
 
   if (!deck) return null;
 
@@ -31,6 +40,7 @@ export default function SwipeScreen() {
     while (position < deck.candidates.length && !exists(position)) position++;
     return position;
   };
+  const total = deck.candidates.length;
   const position = nextAvailable(index);
   const current = deck.candidates[position];
   const next = deck.candidates[nextAvailable(position + 1)];
@@ -39,17 +49,21 @@ export default function SwipeScreen() {
 
   const onSwiped = (direction: SwipeDirection) => {
     if (!current) return;
+    Haptics.impactAsync(direction === 'delete' ? Haptics.ImpactFeedbackStyle.Medium : Haptics.ImpactFeedbackStyle.Light);
     if (direction === 'keep') keep(current.asset.id);
     else markForDeletion(current.asset.id);
     setHistory((h) => [...h, { id: current.asset.id, direction, position }]);
+    drag.value = 0;
     setIndex(position + 1);
   };
 
   const undo = () => {
     const last = undoable.at(-1);
     if (!last) return;
+    Haptics.selectionAsync();
     restore(last.id);
     setHistory((h) => h.slice(0, h.indexOf(last)));
+    drag.value = 0;
     setIndex(last.position);
   };
 
@@ -57,13 +71,16 @@ export default function SwipeScreen() {
     <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]} edges={['bottom']}>
       <Stack.Screen options={{ title: deck.title }} />
 
+      <View style={[styles.track, { backgroundColor: theme.fill }]}>
+        <View
+          style={[styles.trackFill, { backgroundColor: theme.accent, width: `${total ? (position / total) * 100 : 0}%` }]}
+        />
+      </View>
+
       <View style={styles.counter}>
         <Text style={[styles.counterValue, { color: theme.text }]}>{formatBytes(savings.device)}</Text>
         <Text style={[styles.counterLabel, { color: theme.secondary }]}>
-          {usesICloud ? `on iPhone · ${formatBytes(savings.cloud)} in iCloud` : 'ready to free'}
-        </Text>
-        <Text style={[styles.counterLabel, { color: theme.secondary }]}>
-          {Math.min(position + 1, deck.candidates.length)} of {deck.candidates.length}
+          {usesICloud ? `to free on iPhone · ${formatBytes(savings.cloud)} in iCloud` : 'ready to free'}
         </Text>
       </View>
 
@@ -71,40 +88,74 @@ export default function SwipeScreen() {
         {current ? (
           <>
             {next && (
-              <View style={[StyleSheet.absoluteFill, styles.behind]} pointerEvents="none">
+              <Animated.View style={[StyleSheet.absoluteFill, behindStyle]} pointerEvents="none">
                 <SwipeCard key={next.asset.id} candidate={next} onSwiped={() => {}} />
-              </View>
+              </Animated.View>
             )}
-            <SwipeCard key={current.asset.id} ref={cardRef} candidate={current} onSwiped={onSwiped} />
+            <SwipeCard key={current.asset.id} ref={cardRef} candidate={current} onSwiped={onSwiped} drag={drag} />
           </>
         ) : (
           <View style={styles.done}>
+            <SymbolView name="checkmark.circle.fill" size={64} tintColor={theme.keep} />
             <Text style={[styles.doneTitle, { color: theme.text }]}>All caught up</Text>
-            <Text style={[styles.counterLabel, { color: theme.secondary }]}>
+            <Text style={[styles.counterLabel, { color: theme.secondary, textAlign: 'center' }]}>
               Nothing left in {deck.title.toLowerCase()}.
             </Text>
           </View>
         )}
       </View>
 
+      <View style={styles.hint}>
+        {current && history.length === 0 ? (
+          <>
+            <Text style={[styles.hintText, { color: theme.delete }]}>← Delete</Text>
+            <Text style={[styles.hintText, { color: theme.secondary }]}>
+              {position + 1} of {total}
+            </Text>
+            <Text style={[styles.hintText, { color: theme.keep }]}>Keep →</Text>
+          </>
+        ) : (
+          <Text style={[styles.hintText, { color: theme.secondary, flex: 1, textAlign: 'center' }]}>
+            {current ? `${position + 1} of ${total}` : ' '}
+          </Text>
+        )}
+      </View>
+
       <View style={styles.actions}>
-        <RoundButton label="✕" color={theme.delete} disabled={!current} onPress={() => cardRef.current?.swipe('delete')} />
-        <RoundButton label="↺" color={theme.secondary} small disabled={undoable.length === 0} onPress={undo} />
-        <RoundButton label="✓" color={theme.keep} disabled={!current} onPress={() => cardRef.current?.swipe('keep')} />
+        <RoundButton
+          symbol="xmark"
+          color={theme.delete}
+          disabled={!current}
+          onPress={() => cardRef.current?.swipe('delete')}
+        />
+        <RoundButton symbol="arrow.uturn.backward" color={theme.secondary} small disabled={!undoable.length} onPress={undo} />
+        <RoundButton symbol="heart.fill" color={theme.keep} disabled={!current} onPress={() => cardRef.current?.swipe('keep')} />
       </View>
 
       <Pressable
-        style={[styles.review, { backgroundColor: theme.accent, opacity: pending.length ? 1 : 0.4 }]}
+        style={({ pressed }) => [
+          styles.review,
+          { backgroundColor: theme.accent, opacity: !pending.length ? 0.35 : pressed ? 0.8 : 1 },
+        ]}
         disabled={!pending.length}
         onPress={() => router.push('/review')}
       >
-        <Text style={styles.reviewText}>Review {pending.length} to delete</Text>
+        <Text style={styles.reviewText}>
+          {pending.length ? `Review ${pending.length} to delete` : 'Swipe left on what you don’t need'}
+        </Text>
+        {pending.length > 0 && <SymbolView name="chevron.right" size={14} tintColor="#fff" weight="semibold" />}
       </Pressable>
     </SafeAreaView>
   );
 }
 
-function RoundButton(props: { label: string; color: string; small?: boolean; disabled?: boolean; onPress: () => void }) {
+function RoundButton(props: {
+  symbol: SFSymbol;
+  color: string;
+  small?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
   const theme = useTheme();
   const size = props.small ? 52 : 68;
   return (
@@ -118,33 +169,46 @@ function RoundButton(props: { label: string; color: string; small?: boolean; dis
           height: size,
           borderRadius: size / 2,
           backgroundColor: theme.surface,
-          opacity: props.disabled ? 0.35 : pressed ? 0.6 : 1,
+          opacity: props.disabled ? 0.35 : 1,
+          transform: [{ scale: pressed ? 0.92 : 1 }],
         },
       ]}
     >
-      <Text style={{ color: props.color, fontSize: props.small ? 22 : 28, fontWeight: '600' }}>{props.label}</Text>
+      <SymbolView name={props.symbol} size={props.small ? 20 : 28} tintColor={props.color} weight="bold" />
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, paddingHorizontal: 16 },
-  counter: { alignItems: 'center', paddingVertical: 12 },
-  counterValue: { fontSize: 34, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  track: { height: 4, borderRadius: 2, overflow: 'hidden', marginTop: 4 },
+  trackFill: { height: 4, borderRadius: 2 },
+  counter: { alignItems: 'center', paddingVertical: 14 },
+  counterValue: { fontSize: 36, fontWeight: '700', fontVariant: ['tabular-nums'] },
   counterLabel: { fontSize: 15 },
   deck: { flex: 1 },
-  behind: { transform: [{ scale: 0.95 }], opacity: 0.6 },
-  done: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 },
-  doneTitle: { fontSize: 24, fontWeight: '600' },
-  actions: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 28, paddingVertical: 20 },
+  done: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, paddingHorizontal: 24 },
+  doneTitle: { fontSize: 26, fontWeight: '700' },
+  hint: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 8, paddingTop: 12 },
+  hintText: { fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  actions: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 32, paddingVertical: 16 },
   round: {
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000',
-    shadowOpacity: 0.08,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
   },
-  review: { borderRadius: 14, paddingVertical: 16, alignItems: 'center', marginBottom: 8 },
+  review: {
+    flexDirection: 'row',
+    gap: 8,
+    borderRadius: 16,
+    borderCurve: 'continuous',
+    paddingVertical: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
   reviewText: { color: '#fff', fontSize: 17, fontWeight: '600' },
 });

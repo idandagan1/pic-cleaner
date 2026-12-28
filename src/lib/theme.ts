@@ -1,12 +1,14 @@
 import { useColorScheme } from 'react-native';
 
 const light = {
-  background: '#F5F5F7',
+  background: '#F2F2F7',
   surface: '#FFFFFF',
-  text: '#1D1D1F',
-  secondary: '#6E6E73',
-  separator: '#E5E5EA',
-  accent: '#0071E3',
+  fill: '#E9E9EE',
+  text: '#1C1C1E',
+  secondary: '#8A8A8E',
+  separator: '#E3E3E8',
+  accent: '#0A7CFF',
+  accentDeep: '#0058D6',
   keep: '#34C759',
   delete: '#FF3B30',
 };
@@ -14,10 +16,12 @@ const light = {
 const dark: typeof light = {
   background: '#000000',
   surface: '#1C1C1E',
+  fill: '#2C2C2E',
   text: '#F5F5F7',
   secondary: '#98989D',
   separator: '#38383A',
   accent: '#0A84FF',
+  accentDeep: '#0A4FB8',
   keep: '#30D158',
   delete: '#FF453A',
 };
