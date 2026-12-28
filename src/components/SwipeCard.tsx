@@ -18,9 +18,12 @@ import { scheduleOnRN } from 'react-native-worklets';
 import type { PhotoAsset } from '../../modules/photo-scanner';
 import type { Candidate } from '@/lib/categories';
 import { formatBytes, formatDate, formatDuration, photoUri } from '@/lib/format';
+import { useLibrary } from '@/lib/library';
 import { useTheme } from '@/lib/theme';
+import { VideoPreview } from './VideoPreview';
 
-export type SwipeDirection = 'keep' | 'delete';
+/** `still`: keep a Live Photo as a plain photo, dropping its video. */
+export type SwipeDirection = 'keep' | 'delete' | 'still';
 
 export type SwipeCardHandle = {
   swipe: (direction: SwipeDirection) => void;
@@ -29,18 +32,25 @@ export type SwipeCardHandle = {
 type Props = {
   candidate: Candidate;
   onSwiped: (direction: SwipeDirection) => void;
-  /** Drag progress shared with the card underneath: -1 (delete) … 1 (keep). */
+  /** Drag progress shared with the card underneath: 0 at rest, 1 when the card is about to go. */
   drag?: SharedValue<number>;
+  /** Only the top card loads interactive content such as video playback. */
+  active?: boolean;
   ref?: Ref<SwipeCardHandle>;
 };
 
 const VELOCITY_THRESHOLD = 800;
+const UP_THRESHOLD = 120;
+
+export function canKeepAsStill(asset: PhotoAsset): boolean {
+  return asset.liveVideoSize > 0;
+}
 
 function badgeFor(asset: PhotoAsset): { symbol: SFSymbol; label: string } | null {
   if (asset.mediaType === 'video') return { symbol: 'play.fill', label: formatDuration(asset.duration) };
   if (asset.isScreenshot) return { symbol: 'camera.viewfinder', label: 'Screenshot' };
   if (asset.isBurstExtra) return { symbol: 'square.stack.3d.down.right.fill', label: 'Burst' };
-  if (asset.isLivePhoto) return { symbol: 'livephoto', label: 'Live' };
+  if (asset.isLivePhoto) return { symbol: 'livephoto', label: 'Live Photo' };
   return null;
 }
 
@@ -48,10 +58,14 @@ const tick = () => {
   Haptics.selectionAsync();
 };
 
-export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
+export function SwipeCard({ candidate, onSwiped, drag, active = true, ref }: Props) {
   const theme = useTheme();
-  const { width } = useWindowDimensions();
+  const { usesICloud } = useLibrary();
+  const { width, height } = useWindowDimensions();
   const threshold = width * 0.3;
+  const { asset, compareToId } = candidate;
+  const allowStill = canKeepAsStill(asset);
+
   const translateX = useSharedValue(0);
   const translateY = useSharedValue(0);
   // Set once the card is leaving, so a second tap or drag can't swipe it twice.
@@ -67,11 +81,16 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
     'worklet';
     if (dismissed.value) return;
     dismissed.value = true;
-    const sign = direction === 'keep' ? 1 : -1;
-    if (drag) drag.value = withTiming(sign, { duration: 220 });
-    translateX.value = withTiming(sign * width * 1.5, { duration: 220 }, (finished) => {
+    if (drag) drag.value = withTiming(1, { duration: 220 });
+    const done = (finished?: boolean) => {
+      'worklet';
       if (finished) scheduleOnRN(notifySwiped, direction);
-    });
+    };
+    if (direction === 'still') {
+      translateY.value = withTiming(-height * 1.2, { duration: 240 }, done);
+    } else {
+      translateX.value = withTiming((direction === 'keep' ? 1 : -1) * width * 1.5, { duration: 220 }, done);
+    }
   };
 
   useImperativeHandle(ref, () => ({ swipe: flyAway }));
@@ -82,8 +101,10 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
       if (dismissed.value) return;
       translateX.value = e.translationX;
       translateY.value = e.translationY;
-      if (drag) drag.value = Math.max(-1, Math.min(1, e.translationX / threshold));
-      const past = Math.abs(e.translationX) > threshold;
+      const up = allowStill ? Math.max(0, -e.translationY) / UP_THRESHOLD : 0;
+      const side = Math.abs(e.translationX) / threshold;
+      if (drag) drag.value = Math.min(1, Math.max(up, side));
+      const past = side > 1 || (up > 1 && -e.translationY > Math.abs(e.translationX));
       if (past !== pastThreshold.value) {
         pastThreshold.value = past;
         scheduleOnRN(tick);
@@ -92,7 +113,10 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
     onDeactivate: (e) => {
       'worklet';
       if (dismissed.value) return;
-      if (Math.abs(e.translationX) > threshold || Math.abs(e.velocityX) > VELOCITY_THRESHOLD) {
+      const goingUp = allowStill && -e.translationY > Math.abs(e.translationX);
+      if (goingUp && (-e.translationY > UP_THRESHOLD || -e.velocityY > VELOCITY_THRESHOLD)) {
+        flyAway('still');
+      } else if (!goingUp && (Math.abs(e.translationX) > threshold || Math.abs(e.velocityX) > VELOCITY_THRESHOLD)) {
         flyAway(e.translationX > 0 ? 'keep' : 'delete');
       } else {
         translateX.value = withSpring(0);
@@ -106,29 +130,40 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
   const cardStyle = useAnimatedStyle(() => ({
     transform: [
       { translateX: translateX.value },
-      { translateY: translateY.value * 0.4 },
+      { translateY: allowStill ? Math.min(translateY.value, translateY.value * 0.4) : translateY.value * 0.4 },
       { rotate: `${interpolate(translateX.value, [-width, width], [-10, 10])}deg` },
     ],
   }));
-  const keepTint = useAnimatedStyle(() => ({
-    opacity: interpolate(translateX.value, [0, threshold], [0, 0.35], 'clamp'),
-  }));
-  const deleteTint = useAnimatedStyle(() => ({
-    opacity: interpolate(translateX.value, [-threshold, 0], [0.35, 0], 'clamp'),
-  }));
-  const keepIcon = useAnimatedStyle(() => {
-    const p = interpolate(translateX.value, [0, threshold], [0, 1], 'clamp');
+  // Horizontal intent wins unless the drag is mostly upward.
+  const upAmount = () => {
+    'worklet';
+    return allowStill && -translateY.value > Math.abs(translateX.value) ? -translateY.value : 0;
+  };
+  const sideAmount = (sign: 1 | -1) => {
+    'worklet';
+    return upAmount() > 0 ? 0 : Math.max(0, sign * translateX.value);
+  };
+  const tint = (amount: number, limit: number) => {
+    'worklet';
+    return interpolate(amount, [0, limit], [0, 0.35], 'clamp');
+  };
+  const icon = (amount: number, limit: number) => {
+    'worklet';
+    const p = interpolate(amount, [0, limit], [0, 1], 'clamp');
     return { opacity: p, transform: [{ scale: 0.6 + p * 0.4 }] };
-  });
-  const deleteIcon = useAnimatedStyle(() => {
-    const p = interpolate(translateX.value, [-threshold, 0], [1, 0], 'clamp');
-    return { opacity: p, transform: [{ scale: 0.6 + p * 0.4 }] };
-  });
+  };
+  const keepTint = useAnimatedStyle(() => ({ opacity: tint(sideAmount(1), threshold) }));
+  const deleteTint = useAnimatedStyle(() => ({ opacity: tint(sideAmount(-1), threshold) }));
+  const stillTint = useAnimatedStyle(() => ({ opacity: tint(upAmount(), UP_THRESHOLD) }));
+  const keepIcon = useAnimatedStyle(() => icon(sideAmount(1), threshold));
+  const deleteIcon = useAnimatedStyle(() => icon(sideAmount(-1), threshold));
+  const stillIcon = useAnimatedStyle(() => icon(upAmount(), UP_THRESHOLD));
 
-  const { asset, compareToId } = candidate;
   const uri = photoUri(asset.id);
   const badge = badgeFor(asset);
-  const onlyInICloud = asset.localSize < asset.size;
+  // With "Optimize iPhone Storage" the phone holds only a small preview.
+  const originalInICloud = usesICloud && asset.localSize < asset.size / 2;
+  const where = !usesICloud ? 'on this iPhone' : originalInICloud ? 'in iCloud' : 'on iPhone and in iCloud';
 
   return (
     <GestureDetector gesture={pan}>
@@ -136,17 +171,28 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
         <Image source={{ uri }} style={StyleSheet.absoluteFill} contentFit="cover" blurRadius={40} />
         <View style={[StyleSheet.absoluteFill, styles.dim]} />
         <Image source={{ uri }} style={StyleSheet.absoluteFill} contentFit="contain" transition={120} />
+        {asset.mediaType === 'video' && active && <VideoPreview id={asset.id} />}
 
-        <LinearGradient colors={['transparent', 'rgba(0,0,0,0.7)']} style={styles.gradient} pointerEvents="none" />
+        <LinearGradient colors={['transparent', 'rgba(0,0,0,0.75)']} style={styles.gradient} pointerEvents="none" />
         <View style={styles.caption} pointerEvents="none">
-          <Text style={styles.size}>{formatBytes(asset.size)}</Text>
+          <View style={styles.sizeRow}>
+            <Text style={styles.size}>{formatBytes(asset.size)}</Text>
+            {originalInICloud && <SymbolView name="icloud.fill" size={16} tintColor="#fff" />}
+            <Text style={styles.where}>{where}</Text>
+          </View>
           <Text style={styles.meta}>
             {formatDate(asset.creationTime)} · {asset.width}×{asset.height}
           </Text>
-          {onlyInICloud && (
-            <View style={styles.row}>
-              <SymbolView name="icloud.fill" size={13} tintColor="rgba(255,255,255,0.85)" />
-              <Text style={styles.meta}>Only {formatBytes(asset.localSize)} on this iPhone</Text>
+          {originalInICloud && (
+            <Text style={styles.meta}>The original is in iCloud. This iPhone keeps only a small preview.</Text>
+          )}
+          {allowStill && (
+            <View style={styles.liveNote}>
+              <SymbolView name="livephoto" size={16} tintColor="#fff" />
+              <Text style={styles.liveText}>
+                <Text style={styles.liveStrong}>Live Photo: </Text>
+                {formatBytes(asset.liveVideoSize)} of this is a 3-second video. Swipe up to keep just the photo.
+              </Text>
             </View>
           )}
         </View>
@@ -170,11 +216,15 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
 
         <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.keep }, keepTint]} pointerEvents="none" />
         <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.delete }, deleteTint]} pointerEvents="none" />
+        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.accent }, stillTint]} pointerEvents="none" />
         <Animated.View style={[styles.centerIcon, { backgroundColor: theme.keep }, keepIcon]} pointerEvents="none">
           <SymbolView name="heart.fill" size={40} tintColor="#fff" />
         </Animated.View>
         <Animated.View style={[styles.centerIcon, { backgroundColor: theme.delete }, deleteIcon]} pointerEvents="none">
           <SymbolView name="trash.fill" size={38} tintColor="#fff" />
+        </Animated.View>
+        <Animated.View style={[styles.centerIcon, { backgroundColor: theme.accent }, stillIcon]} pointerEvents="none">
+          <SymbolView name="livephoto.slash" size={40} tintColor="#fff" />
         </Animated.View>
       </Animated.View>
     </GestureDetector>
@@ -190,11 +240,23 @@ const styles = StyleSheet.create({
     borderCurve: 'continuous',
   },
   dim: { backgroundColor: 'rgba(0,0,0,0.25)' },
-  gradient: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 160 },
-  caption: { position: 'absolute', left: 20, right: 20, bottom: 18, gap: 3 },
+  gradient: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 220 },
+  caption: { position: 'absolute', left: 20, right: 20, bottom: 18, gap: 4 },
+  sizeRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   size: { color: '#fff', fontSize: 28, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  meta: { color: 'rgba(255,255,255,0.85)', fontSize: 14 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  where: { color: '#fff', fontSize: 17, fontWeight: '600' },
+  meta: { color: 'rgba(255,255,255,0.85)', fontSize: 14, lineHeight: 19 },
+  liveNote: {
+    flexDirection: 'row',
+    gap: 8,
+    alignItems: 'flex-start',
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    borderRadius: 12,
+    padding: 10,
+    marginTop: 6,
+  },
+  liveText: { flex: 1, color: '#fff', fontSize: 13, lineHeight: 18 },
+  liveStrong: { fontWeight: '700' },
   pill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -212,7 +274,7 @@ const styles = StyleSheet.create({
   centerIcon: {
     position: 'absolute',
     alignSelf: 'center',
-    top: '42%',
+    top: '38%',
     width: 88,
     height: 88,
     borderRadius: 44,

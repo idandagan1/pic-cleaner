@@ -69,6 +69,8 @@ function Dashboard() {
     duplicatesProgress,
     categories,
     pending,
+    pendingStill,
+    awaitingOffload,
     freed,
     keptCount,
     resetKept,
@@ -86,6 +88,15 @@ function Dashboard() {
           <Text style={styles.heroLabel}>Freed so far</Text>
           <Text style={styles.heroValue}>{formatBytes(freed.device)}</Text>
           {freed.cloud > 0 && <Text style={styles.heroSub}>+ {formatBytes(freed.cloud)} in iCloud</Text>}
+          {awaitingOffload.count > 0 && (
+            <View style={[styles.heroRow, { marginTop: 8 }]}>
+              <SymbolView name="icloud.and.arrow.up" size={16} tintColor="rgba(255,255,255,0.85)" />
+              <Text style={[styles.heroSub, { flex: 1 }]}>
+                {awaitingOffload.count} new {awaitingOffload.count === 1 ? 'still uses' : 'stills use'}{' '}
+                {formatBytes(awaitingOffload.bytes)} on iPhone until iOS moves them to iCloud
+              </Text>
+            </View>
+          )}
           <View style={styles.heroDivider} />
           <View style={styles.heroRow}>
             <SymbolView name="photo.on.rectangle" size={16} tintColor="rgba(255,255,255,0.85)" />
@@ -105,16 +116,16 @@ function Dashboard() {
           </Pressable>
         )}
 
-        {pending.length > 0 && (
+        {pending.length + pendingStill.length > 0 && (
           <Pressable
             onPress={() => router.push('/review')}
             style={({ pressed }) => [styles.card, styles.rowCard, { backgroundColor: theme.surface, opacity: pressed ? 0.7 : 1 }]}
           >
             <IconTile symbol="trash.fill" tint={theme.delete} />
             <View style={{ flex: 1 }}>
-              <Text style={[styles.rowTitle, { color: theme.text }]}>{pending.length} ready to delete</Text>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>{describePending(pending.length, pendingStill.length)}</Text>
               <Text style={[styles.rowSubtitle, { color: theme.secondary }]}>
-                Review and free {formatBytes(savingsFor(pending).device)}
+                Review and free {formatBytes(savingsFor(pending, pendingStill).device)}
               </Text>
             </View>
             <SymbolView name="chevron.right" size={14} tintColor={theme.secondary} weight="semibold" />
@@ -173,6 +184,13 @@ function Dashboard() {
       </ScrollView>
     </SafeAreaView>
   );
+}
+
+function describePending(deletes: number, stills: number) {
+  const parts = [];
+  if (deletes) parts.push(`${deletes} to delete`);
+  if (stills) parts.push(`${stills} to keep as still`);
+  return parts.join(' · ');
 }
 
 function IconTile({ symbol, tint }: { symbol: SFSymbol; tint: string }) {

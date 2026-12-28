@@ -1,3 +1,4 @@
+import AVFoundation
 import ExpoModulesCore
 import Photos
 import UIKit
@@ -17,7 +18,7 @@ public class PhotoScannerModule: Module {
   // date, so cached sizes are re-measured after this long.
   private let sizeCacheTTL: TimeInterval = 3 * 24 * 3600
 
-  private lazy var sizeCache: [String: SizeEntry] = DiskCache.load("sizes.json") ?? [:]
+  private lazy var sizeCache: [String: SizeEntry] = DiskCache.load("sizes-v2.json") ?? [:]
   private lazy var distanceCache: [String: Float] = DiskCache.load("distances.json") ?? [:]
   private var lastFetch: PHFetchResult<PHAsset>?
   private var changeObserver: ChangeObserver?
@@ -69,10 +70,40 @@ public class PhotoScannerModule: Module {
         var items: [[String: Any]] = []
         PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
           let sizes = self.measure(asset)
-          items.append(["id": asset.localIdentifier, "size": sizes.total, "localSize": sizes.local])
+          items.append(["id": asset.localIdentifier].merging(sizes.fields) { a, _ in a })
         }
-        DiskCache.save(self.sizeCache, "sizes.json")
+        DiskCache.save(self.sizeCache, "sizes-v2.json")
         promise.resolve(items)
+      }
+    }
+
+    // A file URL AVPlayer can open, downloading from iCloud if needed. Slo-mo
+    // and other edited videos come back as compositions and are exported.
+    AsyncFunction("getVideoUrl") { (id: String, promise: Promise) in
+      guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+        promise.resolve(nil)
+        return
+      }
+      let options = PHVideoRequestOptions()
+      options.isNetworkAccessAllowed = true
+      options.deliveryMode = .automatic
+      PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+        if let urlAsset = avAsset as? AVURLAsset {
+          promise.resolve(urlAsset.url.absoluteString)
+          return
+        }
+        guard let avAsset,
+          let export = AVAssetExportSession(asset: avAsset, presetName: AVAssetExportPresetHighestQuality)
+        else {
+          promise.resolve(nil)
+          return
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        export.outputURL = file
+        export.outputFileType = .mov
+        export.exportAsynchronously {
+          promise.resolve(export.status == .completed ? file.absoluteString : nil)
+        }
       }
     }
 
@@ -82,18 +113,12 @@ public class PhotoScannerModule: Module {
       }
     }
 
-    AsyncFunction("deleteAssets") { (ids: [String], promise: Promise) in
-      let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
-      PHPhotoLibrary.shared().performChanges({
-        PHAssetChangeRequest.deleteAssets(assets)
-      }) { success, error in
-        if success {
-          promise.resolve(true)
-        } else if let error = error as NSError?, error.code != NSUserCancelledError {
-          promise.reject("ERR_DELETE", error.localizedDescription)
-        } else {
-          promise.resolve(false)
-        }
+    // Deletes `deleteIds` and replaces each of `stillIds` (Live Photos) with a
+    // still-only copy, all behind a single iOS confirmation. Resolves null if
+    // the user cancels.
+    AsyncFunction("applyChanges") { (deleteIds: [String], stillIds: [String], promise: Promise) in
+      self.queue.async {
+        self.applyChanges(deleteIds: deleteIds, stillIds: stillIds, promise: promise)
       }
     }
   }
@@ -137,6 +162,8 @@ public class PhotoScannerModule: Module {
         "isFavorite": asset.isFavorite,
         "size": sizes.total,
         "localSize": sizes.local,
+        "liveVideoSize": sizes.liveVideo,
+        "localLiveVideoSize": sizes.localLiveVideo,
         "creationTime": (asset.creationDate?.timeIntervalSince1970 ?? 0) * 1000,
         "width": asset.pixelWidth,
         "height": asset.pixelHeight,
@@ -144,7 +171,7 @@ public class PhotoScannerModule: Module {
       ])
     }
     sizeCache = freshCache
-    DiskCache.save(freshCache, "sizes.json")
+    DiskCache.save(freshCache, "sizes-v2.json")
     sendEvent("onScanProgress", ["done": total, "total": total])
     return items
   }
@@ -161,21 +188,109 @@ public class PhotoScannerModule: Module {
     return entry
   }
 
+  private static let liveVideoTypes: Set<PHAssetResourceType> = [
+    .pairedVideo, .fullSizePairedVideo, .adjustmentBasePairedVideo,
+  ]
+
   private static func fileSizes(_ asset: PHAsset, modified: Double) -> SizeEntry {
-    var total: Double = 0
-    var local: Double = 0
+    var entry = SizeEntry(modified: modified, checked: Date().timeIntervalSince1970)
     for resource in PHAssetResource.assetResources(for: asset) {
       let size = (resource.value(forKey: "fileSize") as? NSNumber)?.doubleValue ?? 0
-      total += size
-      if isLocallyAvailable(resource) { local += size }
+      let isLocal = isLocallyAvailable(resource)
+      entry.total += size
+      if isLocal { entry.local += size }
+      if liveVideoTypes.contains(resource.type) {
+        entry.liveVideo += size
+        if isLocal { entry.localLiveVideo += size }
+      }
     }
-    return SizeEntry(modified: modified, checked: Date().timeIntervalSince1970, total: total, local: local)
+    return entry
   }
 
   private static func isLocallyAvailable(_ resource: PHAssetResource) -> Bool {
     guard resource.responds(to: Selector(("isLocallyAvailable"))) || resource.responds(to: Selector(("locallyAvailable")))
     else { return true }
     return (resource.value(forKey: "locallyAvailable") as? Bool) ?? true
+  }
+
+  // MARK: - Apply
+
+  private func applyChanges(deleteIds: [String], stillIds: [String], promise: Promise) {
+    // Download first: the change block must not wait on the network.
+    var stills: [(original: PHAsset, file: URL, filename: String)] = []
+    var failed: [String] = []
+    PHAsset.fetchAssets(withLocalIdentifiers: stillIds, options: nil).enumerateObjects { asset, _, _ in
+      if let export = Self.exportStill(asset) {
+        stills.append((asset, export.file, export.filename))
+      } else {
+        failed.append(asset.localIdentifier)
+      }
+    }
+    let deletions = PHAsset.fetchAssets(withLocalIdentifiers: deleteIds, options: nil)
+    var created: [String: String] = [:]
+
+    PHPhotoLibrary.shared().performChanges({
+      for still in stills {
+        let original = still.original
+        let options = PHAssetResourceCreationOptions()
+        options.originalFilename = still.filename
+        let request = PHAssetCreationRequest.forAsset()
+        request.addResource(with: .photo, fileURL: still.file, options: options)
+        request.creationDate = original.creationDate
+        request.location = original.location
+        request.isFavorite = original.isFavorite
+        guard let placeholder = request.placeholderForCreatedAsset else { continue }
+        created[original.localIdentifier] = placeholder.localIdentifier
+        PHAssetCollection.fetchAssetCollectionsContaining(original, with: .album, options: nil)
+          .enumerateObjects { album, _, _ in
+            guard album.canPerform(.addContent) else { return }
+            PHAssetCollectionChangeRequest(for: album)?.addAssets([placeholder] as NSArray)
+          }
+      }
+      var toDelete: [PHAsset] = stills.map(\.original)
+      deletions.enumerateObjects { asset, _, _ in toDelete.append(asset) }
+      PHAssetChangeRequest.deleteAssets(toDelete as NSArray)
+    }) { success, error in
+      for still in stills {
+        try? FileManager.default.removeItem(at: still.file)
+      }
+      if success {
+        promise.resolve([
+          "converted": stills.map(\.original.localIdentifier),
+          "created": created,
+          "failed": failed,
+        ])
+      } else if let error = error as NSError?, error.code != NSUserCancelledError {
+        promise.reject("ERR_APPLY", error.localizedDescription)
+      } else {
+        promise.resolve(nil)
+      }
+    }
+  }
+
+  // Writes the photo half of a Live Photo to a temp file, downloading it from
+  // iCloud if needed. Edits are kept by taking the rendered version.
+  private static func exportStill(_ asset: PHAsset) -> (file: URL, filename: String)? {
+    let resources = PHAssetResource.assetResources(for: asset)
+    guard let original = resources.first(where: { $0.type == .photo }) else { return nil }
+    let source = resources.first(where: { $0.type == .fullSizePhoto }) ?? original
+    let ext = (source.originalFilename as NSString).pathExtension
+    let file = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension(ext.isEmpty ? "heic" : ext)
+
+    let options = PHAssetResourceRequestOptions()
+    options.isNetworkAccessAllowed = true
+    let done = DispatchSemaphore(value: 0)
+    var succeeded = false
+    PHAssetResourceManager.default().writeData(for: source, toFile: file, options: options) { error in
+      succeeded = error == nil
+      done.signal()
+    }
+    done.wait()
+    guard succeeded else { return nil }
+    let name = (original.originalFilename as NSString).deletingPathExtension
+    return (file, "\(name).\(file.pathExtension)")
   }
 
   // MARK: - Duplicates
@@ -302,10 +417,17 @@ public class PhotoScannerModule: Module {
 
 private struct SizeEntry: Codable {
   let modified: Double
-  /** When the sizes were measured. */
+  /// When the sizes were measured.
   let checked: Double
-  let total: Double
-  let local: Double
+  var total: Double = 0
+  var local: Double = 0
+  /// The video half of a Live Photo: what converting it to a still frees.
+  var liveVideo: Double = 0
+  var localLiveVideo: Double = 0
+
+  var fields: [String: Any] {
+    ["size": total, "localSize": local, "liveVideoSize": liveVideo, "localLiveVideoSize": localLiveVideo]
+  }
 }
 
 private final class ChangeObserver: NSObject, PHPhotoLibraryChangeObserver {

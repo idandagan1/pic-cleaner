@@ -1,6 +1,6 @@
 import type { PhotoAsset } from '../../modules/photo-scanner';
 
-export type CategoryKey = 'duplicates' | 'screenshots' | 'videos' | 'bursts' | 'biggest';
+export type CategoryKey = 'duplicates' | 'live' | 'screenshots' | 'videos' | 'bursts' | 'biggest';
 
 export type Candidate = {
   asset: PhotoAsset;
@@ -22,6 +22,8 @@ export type CategoryIndex = {
   videos: PhotoAsset[];
   screenshots: PhotoAsset[];
   bursts: PhotoAsset[];
+  /** Live Photos, biggest video first. */
+  live: PhotoAsset[];
   bySize: PhotoAsset[];
 };
 
@@ -39,6 +41,7 @@ export function indexCategories(assets: PhotoAsset[], duplicateGroups: string[][
     videos: bySize.filter((a) => a.mediaType === 'video'),
     screenshots: bySize.filter((a) => a.isScreenshot),
     bursts: assets.filter((a) => a.isBurstExtra),
+    live: assets.filter((a) => a.liveVideoSize > 0).sort((a, b) => b.liveVideoSize - a.liveVideoSize),
     bySize,
   };
 }
@@ -79,16 +82,29 @@ export function buildCategories(index: CategoryIndex, kept: Set<string>, pending
   const groupSize = (group: Candidate[]) => group.reduce((sum, c) => sum + c.asset.size, 0);
   const duplicates = duplicateGroups.sort((a, b) => groupSize(b) - groupSize(a)).flat();
 
-  const make = (key: CategoryKey, title: string, description: string, candidates: Candidate[]): Category => ({
+  const make = (
+    key: CategoryKey,
+    title: string,
+    description: string,
+    candidates: Candidate[],
+    sizeOf = (a: PhotoAsset) => a.size,
+  ): Category => ({
     key,
     title,
     description,
     candidates,
-    totalSize: candidates.reduce((sum, c) => sum + c.asset.size, 0),
+    totalSize: candidates.reduce((sum, c) => sum + sizeOf(c.asset), 0),
   });
 
   return [
     make('duplicates', 'Similar photos', 'Biggest savings first', duplicates),
+    make(
+      'live',
+      'Live Photos',
+      'Keep the photo, drop the video',
+      toCandidates(index.live),
+      (a) => a.liveVideoSize,
+    ),
     make('videos', 'Videos', 'Largest first', toCandidates(index.videos)),
     make('screenshots', 'Screenshots', 'Largest first', toCandidates(index.screenshots)),
     make('bursts', 'Burst extras', 'Frames iOS didn’t pick as the best', toCandidates(index.bursts)),

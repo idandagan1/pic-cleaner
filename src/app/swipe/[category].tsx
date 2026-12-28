@@ -6,7 +6,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, { interpolate, useAnimatedStyle, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { SwipeCard, type SwipeCardHandle, type SwipeDirection } from '@/components/SwipeCard';
+import { canKeepAsStill, SwipeCard, type SwipeCardHandle, type SwipeDirection } from '@/components/SwipeCard';
 import type { Candidate, CategoryKey } from '@/lib/categories';
 import { formatBytes } from '@/lib/format';
 import { useLibrary } from '@/lib/library';
@@ -17,7 +17,8 @@ type HistoryEntry = { id: string; direction: SwipeDirection; position: number };
 export default function SwipeScreen() {
   const theme = useTheme();
   const { category: key } = useLocalSearchParams<{ category: CategoryKey }>();
-  const { categories, keep, markForDeletion, restore, pending, savingsFor, usesICloud, assetById } = useLibrary();
+  const { categories, keep, markForDeletion, markForStill, restore, pending, pendingStill, savingsFor, usesICloud, assetById } =
+    useLibrary();
 
   // Snapshot the deck so it doesn't reshuffle as the library state changes under us.
   const [deck] = useState(() => categories.find((c) => c.key === key));
@@ -39,13 +40,15 @@ export default function SwipeScreen() {
   const position = nextAvailable(index);
   const current = deck.candidates[position];
   const next = deck.candidates[nextAvailable(position + 1)];
-  const savings = savingsFor(pending);
+  const savings = savingsFor(pending, pendingStill);
+  const pendingCount = pending.length + pendingStill.length;
   const undoable = history.filter((entry) => assetById(entry.id));
 
   const onSwiped = (direction: SwipeDirection) => {
     if (!current) return;
     Haptics.impactAsync(direction === 'delete' ? Haptics.ImpactFeedbackStyle.Medium : Haptics.ImpactFeedbackStyle.Light);
     if (direction === 'keep') keep(current.asset.id);
+    else if (direction === 'still') markForStill(current.asset.id);
     else markForDeletion(current.asset.id);
     setHistory((h) => [...h, { id: current.asset.id, direction, position }]);
     drag.value = 0;
@@ -130,21 +133,29 @@ export default function SwipeScreen() {
           onPress={() => cardRef.current?.swipe('delete')}
         />
         <RoundButton symbol="arrow.uturn.backward" color={theme.secondary} small disabled={!undoable.length} onPress={undo} />
+        {current && canKeepAsStill(current.asset) && (
+          <RoundButton
+            symbol="livephoto.slash"
+            color={theme.accent}
+            small
+            onPress={() => cardRef.current?.swipe('still')}
+          />
+        )}
         <RoundButton symbol="heart.fill" color={theme.keep} disabled={!current} onPress={() => cardRef.current?.swipe('keep')} />
       </View>
 
       <Pressable
         style={({ pressed }) => [
           styles.review,
-          { backgroundColor: theme.accent, opacity: !pending.length ? 0.35 : pressed ? 0.8 : 1 },
+          { backgroundColor: theme.accent, opacity: !pendingCount ? 0.35 : pressed ? 0.8 : 1 },
         ]}
-        disabled={!pending.length}
+        disabled={!pendingCount}
         onPress={() => router.push('/review')}
       >
         <Text style={styles.reviewText}>
-          {pending.length ? `Review ${pending.length} to delete` : 'Swipe left on what you don’t need'}
+          {pendingCount ? `Review ${pendingCount} changes` : 'Swipe left on what you don’t need'}
         </Text>
-        {pending.length > 0 && <SymbolView name="chevron.right" size={14} tintColor="#fff" weight="semibold" />}
+        {pendingCount > 0 && <SymbolView name="chevron.right" size={14} tintColor="#fff" weight="semibold" />}
       </Pressable>
     </SafeAreaView>
   );
@@ -169,6 +180,7 @@ function DeckCard(props: {
         candidate={props.candidate}
         ref={isTop ? props.cardRef : undefined}
         onSwiped={isTop ? props.onSwiped : () => {}}
+        active={isTop}
         drag={drag}
       />
     </Animated.View>
@@ -217,7 +229,7 @@ const styles = StyleSheet.create({
   doneTitle: { fontSize: 26, fontWeight: '700' },
   hint: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 8, paddingTop: 12 },
   hintText: { fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
-  actions: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 32, paddingVertical: 16 },
+  actions: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 24, paddingVertical: 16 },
   round: {
     alignItems: 'center',
     justifyContent: 'center',
