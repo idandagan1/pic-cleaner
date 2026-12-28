@@ -11,6 +11,7 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.idandagan.piccleaner",
+      "buildNumber": "1",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Pic Cleaner shows you photos and videos one by one so you can choose what to delete. Your photos never leave your device.",
         "PHPhotoLibraryPreventAutomaticLimitedAccessAlert": true,

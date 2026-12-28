@@ -1,7 +1,9 @@
+import * as Application from 'expo-application';
 import { router } from 'expo-router';
-import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import type { Progress } from '../../modules/photo-scanner';
 import type { Category } from '@/lib/categories';
 import { formatBytes } from '@/lib/format';
 import { useLibrary } from '@/lib/library';
@@ -86,25 +88,39 @@ function Dashboard() {
         )}
 
         {!assets ? (
-          <Text style={[styles.body, { color: theme.secondary, textAlign: 'center', marginTop: 32 }]}>
-            Scanning your library…
-            {scanProgress ? ` ${percent(scanProgress)}%` : ''}
-          </Text>
-        ) : (
-          <View style={[styles.list, { backgroundColor: theme.surface }]}>
-            {categories.map((category, i) => (
-              <CategoryRow
-                key={category.key}
-                category={category}
-                isLast={i === categories.length - 1}
-                status={
-                  category.key === 'duplicates' && duplicatesProgress
-                    ? `Analyzing… ${percent(duplicatesProgress)}%`
-                    : undefined
-                }
-              />
-            ))}
+          <View style={[styles.scanCard, { backgroundColor: theme.surface }]}>
+            <ActivityIndicator color={theme.accent} />
+            <Text style={[styles.rowTitle, { color: theme.text }]}>
+              Scanning your library{scanProgress ? ` · ${percent(scanProgress)}%` : '…'}
+            </Text>
+            <ProgressBar progress={scanProgress} />
+            <Text style={[styles.rowSubtitle, { color: theme.secondary, textAlign: 'center' }]}>
+              Measuring how much space each photo and video takes. The first scan takes a moment; after that it’s
+              quick.
+            </Text>
           </View>
+        ) : (
+          <>
+            {duplicatesProgress && (
+              <View style={[styles.notice, { backgroundColor: theme.surface }]}>
+                <ActivityIndicator size="small" color={theme.accent} />
+                <Text style={[styles.rowSubtitle, { color: theme.text, flex: 1, marginTop: 0 }]}>
+                  You can start now. We’re still finding similar photos in the background, and they’ll show up below
+                  when ready.
+                </Text>
+              </View>
+            )}
+            <View style={[styles.list, { backgroundColor: theme.surface }]}>
+              {categories.map((category, i) => (
+                <CategoryRow
+                  key={category.key}
+                  category={category}
+                  isLast={i === categories.length - 1}
+                  progress={category.key === 'duplicates' ? duplicatesProgress : null}
+                />
+              ))}
+            </View>
+          </>
         )}
 
         {keptCount > 0 && (
@@ -115,6 +131,10 @@ function Dashboard() {
             </Text>
           </Pressable>
         )}
+
+        <Text style={[styles.version, { color: theme.secondary }]}>
+          Version {Application.nativeApplicationVersion} ({Application.nativeBuildVersion})
+        </Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -130,10 +150,12 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-function CategoryRow({ category, isLast, status }: { category: Category; isLast: boolean; status?: string }) {
+function CategoryRow({ category, isLast, progress }: { category: Category; isLast: boolean; progress: Progress | null }) {
   const theme = useTheme();
   const count = category.candidates.length;
   const disabled = count === 0;
+  // Cached results from a previous run stay usable while a rescan runs.
+  const waiting = progress && count === 0;
   return (
     <Pressable
       disabled={disabled}
@@ -146,16 +168,32 @@ function CategoryRow({ category, isLast, status }: { category: Category; isLast:
     >
       <View style={{ flex: 1 }}>
         <Text style={[styles.rowTitle, { color: disabled ? theme.secondary : theme.text }]}>{category.title}</Text>
-        <Text style={[styles.rowSubtitle, { color: theme.secondary }]}>{status ?? category.description}</Text>
-      </View>
-      <View style={{ alignItems: 'flex-end' }}>
-        <Text style={[styles.rowSize, { color: disabled ? theme.secondary : theme.text }]}>
-          {formatBytes(category.totalSize)}
+        <Text style={[styles.rowSubtitle, { color: theme.secondary }]}>
+          {progress ? `${count ? 'Updating' : 'Finding similar photos'}… ${percent(progress)}%` : category.description}
         </Text>
-        <Text style={[styles.rowSubtitle, { color: theme.secondary }]}>{count.toLocaleString()} items</Text>
+        {waiting && <ProgressBar progress={progress} />}
       </View>
+      {waiting ? (
+        <ActivityIndicator color={theme.secondary} />
+      ) : (
+        <View style={{ alignItems: 'flex-end' }}>
+          <Text style={[styles.rowSize, { color: disabled ? theme.secondary : theme.text }]}>
+            {formatBytes(category.totalSize)}
+          </Text>
+          <Text style={[styles.rowSubtitle, { color: theme.secondary }]}>{count.toLocaleString()} items</Text>
+        </View>
+      )}
       <Text style={[styles.chevron, { color: theme.separator }]}>›</Text>
     </Pressable>
+  );
+}
+
+function ProgressBar({ progress }: { progress: Progress | null }) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.track, { backgroundColor: theme.separator }]}>
+      <View style={[styles.fill, { backgroundColor: theme.accent, width: `${progress ? percent(progress) : 0}%` }]} />
+    </View>
   );
 }
 
@@ -185,4 +223,9 @@ const styles = StyleSheet.create({
   rowSubtitle: { fontSize: 13, marginTop: 2 },
   rowSize: { fontSize: 17, fontWeight: '600', fontVariant: ['tabular-nums'] },
   chevron: { fontSize: 24, marginLeft: 4 },
+  scanCard: { borderRadius: 16, padding: 24, alignItems: 'center', gap: 12 },
+  notice: { borderRadius: 14, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  track: { alignSelf: 'stretch', height: 4, borderRadius: 2, overflow: 'hidden', marginTop: 8 },
+  fill: { height: 4, borderRadius: 2 },
+  version: { fontSize: 12, textAlign: 'center', marginTop: 8 },
 });
