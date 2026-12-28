@@ -2,7 +2,7 @@ import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
-import { useImperativeHandle, type Ref } from 'react';
+import { useCallback, useImperativeHandle, useRef, type Ref } from 'react';
 import { StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, {
@@ -57,6 +57,11 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
   // Set once the card is leaving, so a second tap or drag can't swipe it twice.
   const dismissed = useSharedValue(false);
   const pastThreshold = useSharedValue(false);
+  // The card underneath becomes the top card without remounting, so the
+  // callback has to be read at call time rather than captured.
+  const onSwipedRef = useRef(onSwiped);
+  onSwipedRef.current = onSwiped;
+  const notifySwiped = useCallback((direction: SwipeDirection) => onSwipedRef.current(direction), []);
 
   const flyAway = (direction: SwipeDirection) => {
     'worklet';
@@ -65,7 +70,7 @@ export function SwipeCard({ candidate, onSwiped, drag, ref }: Props) {
     const sign = direction === 'keep' ? 1 : -1;
     if (drag) drag.value = withTiming(sign, { duration: 220 });
     translateX.value = withTiming(sign * width * 1.5, { duration: 220 }, (finished) => {
-      if (finished) scheduleOnRN(onSwiped, direction);
+      if (finished) scheduleOnRN(notifySwiped, direction);
     });
   };
 

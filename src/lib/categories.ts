@@ -63,16 +63,21 @@ export function buildCategories(index: CategoryIndex, kept: Set<string>, pending
     return result;
   };
 
-  const duplicates: Candidate[] = [];
+  // Groups that free the most space come first; within a group, biggest first.
+  const duplicateGroups: Candidate[][] = [];
   for (const group of index.groups) {
     // A photo already marked for deletion can't be the one we tell you to keep.
     const members = group.filter((a) => !pending.has(a.id));
     if (members.length < 2) continue;
     const best = pickBest(members);
-    for (const member of members) {
-      if (member !== best && isAvailable(member)) duplicates.push({ asset: member, compareToId: best.id });
-    }
+    const extras = members
+      .filter((member) => member !== best && isAvailable(member))
+      .sort(bySizeDesc)
+      .map((asset) => ({ asset, compareToId: best.id }));
+    if (extras.length) duplicateGroups.push(extras);
   }
+  const groupSize = (group: Candidate[]) => group.reduce((sum, c) => sum + c.asset.size, 0);
+  const duplicates = duplicateGroups.sort((a, b) => groupSize(b) - groupSize(a)).flat();
 
   const make = (key: CategoryKey, title: string, description: string, candidates: Candidate[]): Category => ({
     key,
@@ -83,7 +88,7 @@ export function buildCategories(index: CategoryIndex, kept: Set<string>, pending
   });
 
   return [
-    make('duplicates', 'Similar photos', 'Near-identical shots, compared to the best one', duplicates),
+    make('duplicates', 'Similar photos', 'Biggest savings first', duplicates),
     make('videos', 'Videos', 'Largest first', toCandidates(index.videos)),
     make('screenshots', 'Screenshots', 'Largest first', toCandidates(index.screenshots)),
     make('bursts', 'Burst extras', 'Frames iOS didn’t pick as the best', toCandidates(index.bursts)),

@@ -3,11 +3,11 @@ import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import Animated, { interpolate, useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
+import Animated, { interpolate, useAnimatedStyle, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { SwipeCard, type SwipeCardHandle, type SwipeDirection } from '@/components/SwipeCard';
-import type { CategoryKey } from '@/lib/categories';
+import type { Candidate, CategoryKey } from '@/lib/categories';
 import { formatBytes } from '@/lib/format';
 import { useLibrary } from '@/lib/library';
 import { useTheme } from '@/lib/theme';
@@ -25,11 +25,6 @@ export default function SwipeScreen() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const cardRef = useRef<SwipeCardHandle>(null);
   const drag = useSharedValue(0);
-
-  const behindStyle = useAnimatedStyle(() => {
-    const p = Math.abs(drag.value);
-    return { transform: [{ scale: interpolate(p, [0, 1], [0.93, 1]) }], opacity: interpolate(p, [0, 1], [0.5, 1]) };
-  });
 
   if (!deck) return null;
 
@@ -86,14 +81,20 @@ export default function SwipeScreen() {
 
       <View style={styles.deck}>
         {current ? (
-          <>
-            {next && (
-              <Animated.View style={[StyleSheet.absoluteFill, behindStyle]} pointerEvents="none">
-                <SwipeCard key={next.asset.id} candidate={next} onSwiped={() => {}} />
-              </Animated.View>
-            )}
-            <SwipeCard key={current.asset.id} ref={cardRef} candidate={current} onSwiped={onSwiped} drag={drag} />
-          </>
+          // Same parent and keys, so the card underneath is reused as the next top card instead of remounting.
+          [next, current].map(
+            (candidate) =>
+              candidate && (
+                <DeckCard
+                  key={candidate.asset.id}
+                  candidate={candidate}
+                  isTop={candidate === current}
+                  drag={drag}
+                  cardRef={cardRef}
+                  onSwiped={onSwiped}
+                />
+              ),
+          )
         ) : (
           <View style={styles.done}>
             <SymbolView name="checkmark.circle.fill" size={64} tintColor={theme.keep} />
@@ -146,6 +147,31 @@ export default function SwipeScreen() {
         {pending.length > 0 && <SymbolView name="chevron.right" size={14} tintColor="#fff" weight="semibold" />}
       </Pressable>
     </SafeAreaView>
+  );
+}
+
+function DeckCard(props: {
+  candidate: Candidate;
+  isTop: boolean;
+  drag: SharedValue<number>;
+  cardRef: React.RefObject<SwipeCardHandle | null>;
+  onSwiped: (direction: SwipeDirection) => void;
+}) {
+  const { isTop, drag } = props;
+  const style = useAnimatedStyle(() => {
+    if (isTop) return { transform: [{ scale: 1 }], opacity: 1 };
+    const p = Math.abs(drag.value);
+    return { transform: [{ scale: interpolate(p, [0, 1], [0.93, 1]) }], opacity: interpolate(p, [0, 1], [0.5, 1]) };
+  });
+  return (
+    <Animated.View style={[StyleSheet.absoluteFill, style]} pointerEvents={isTop ? 'auto' : 'none'}>
+      <SwipeCard
+        candidate={props.candidate}
+        ref={isTop ? props.cardRef : undefined}
+        onSwiped={isTop ? props.onSwiped : () => {}}
+        drag={drag}
+      />
+    </Animated.View>
   );
 }
 
